@@ -180,12 +180,16 @@ app.get("/balance/:walletId", async (req, res) => {
         const { walletId } = req.params;
 
         const wallet = await getAsync(
-            "SELECT balance FROM wallets WHERE id = $1",
+            "SELECT balance, suspended FROM wallets WHERE id = $1",
             [walletId]
         );
 
         if (!wallet) {
             return res.json({ error: "Wallet no encontrada" });
+        }
+
+        if (wallet.suspended) {
+            return res.json({ error: "Wallet suspendida" });
         }
 
         res.json({ balance: wallet.balance });
@@ -199,15 +203,34 @@ app.get("/balance/:walletId", async (req, res) => {
 // --- TRANSFER ---
 app.post("/transfer", async (req, res) => {
     try {
-        const { from, to, amount } = req.body;
+        const { from, to, toUsername, amount } = req.body;
 
-        if (!from || !to || !amount) {
+        if (!from || !amount) {
             return res.json({ error: "Faltan datos" });
         }
 
-        if (from === to) {
+        // Permitir enviar por ID (to) o por username (toUsername)
+        let toWalletId = to;
+        if (!toWalletId && toUsername) {
+            const target = await getAsync(
+                "SELECT id FROM wallets WHERE username = $1 AND suspended = 0",
+                [toUsername]
+            );
+            if (!target) {
+                return res.json({ error: "Usuario no encontrado" });
+            }
+            toWalletId = target.id;
+        }
+
+        if (!toWalletId) {
+            return res.json({ error: "Falta destino" });
+        }
+
+
+        if (toWalletId === from) {
             return res.json({ error: "No puedes enviar a ti mismo" });
         }
+
 
         if (amount <= 0) {
             return res.json({ error: "Monto debe ser positivo" });
@@ -215,10 +238,15 @@ app.post("/transfer", async (req, res) => {
 
         // Verificar que ambas wallets existan
         const fromWallet = await getAsync("SELECT balance FROM wallets WHERE id = $1", [from]);
-        const toWallet = await getAsync("SELECT balance FROM wallets WHERE id = $1", [to]);
+        const toWallet = await getAsync("SELECT balance FROM wallets WHERE id = $1", [toWalletId]);
+
 
         if (!fromWallet || !toWallet) {
             return res.json({ error: "Una de las wallets no existe" });
+        }
+
+        if (fromWallet.suspended) {
+            return res.json({ error: "Wallet suspendida" });
         }
 
         if (fromWallet.balance < amount) {
@@ -227,13 +255,15 @@ app.post("/transfer", async (req, res) => {
 
         // Hacer la transferencia
         await pool.query("UPDATE wallets SET balance = balance - $1 WHERE id = $2", [amount, from]);
-        await pool.query("UPDATE wallets SET balance = balance + $1 WHERE id = $2", [amount, to]);
+        await pool.query("UPDATE wallets SET balance = balance + $1 WHERE id = $2", [amount, toWalletId]);
         await pool.query(
             "INSERT INTO transactions (sender, receiver, amount) VALUES ($1, $2, $3)",
-            [from, to, amount]
+            [from, toWalletId, amount]
         );
 
+
         const newBalance = await getAsync("SELECT balance FROM wallets WHERE id = $1", [from]);
+
 
         res.json({ 
             success: true, 
@@ -251,6 +281,14 @@ app.post("/transfer", async (req, res) => {
 app.get("/transactions/:walletId", async (req, res) => {
     try {
         const { walletId } = req.params;
+
+        const wallet = await getAsync("SELECT suspended FROM wallets WHERE id = $1", [walletId]);
+        if (!wallet) {
+            return res.json({ error: "Wallet no encontrada" });
+        }
+        if (wallet.suspended) {
+            return res.json({ error: "Wallet suspendida" });
+        }
 
         const transactions = await allAsync(
             `SELECT id, sender, receiver, amount, created_at 
@@ -278,7 +316,7 @@ app.get("/transactions/:walletId", async (req, res) => {
 
 // =============== ADMIN ===============
 
-const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || "admin123";
+const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || "dani2050";
 
 // --- GRANT (cambiar balance) ---
 app.post("/admin/grant", async (req, res) => {
@@ -450,8 +488,28 @@ app.get("/admin/notice", async (req, res) => {
     }
 });
 
+// --- WALLET SEARCH (autocomplete destino) ---
+app.get("/wallets/search", async (req, res) => {
+    try {
+        const prefix = (req.query.prefix || "").toString().trim();
+        if (!prefix) return res.json({ wallets: [] });
+
+        // Busca por username que empiece con prefix (case-insensitive)
+        const wallets = await allAsync(
+            "SELECT id, username FROM wallets WHERE suspended = 0 AND username ILIKE $1 ORDER BY id ASC LIMIT 10",
+            [prefix + "%"]
+        );
+
+        res.json({ wallets });
+    } catch (err) {
+        console.error(err);
+        res.json({ wallets: [] });
+    }
+});
+
 // =============== INICIAR SERVIDOR ===============
 const PORT = process.env.PORT || 5000;
+
 
 async function startServer() {
     try {
